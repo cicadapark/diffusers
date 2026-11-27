@@ -14,6 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+> **Cicada Park's copy** of [upstream](https://github.com/huggingface/diffusers) at `v0.38.0`, plus the fixes in [CHANGES-cicadapark.md](CHANGES-cicadapark.md). Report bugs upstream unless they are in those fixes.
+
+
 <p align="center">
     <br>
     <img src="https://raw.githubusercontent.com/huggingface/diffusers/main/docs/source/en/imgs/diffusers_library.jpg" width="400"/>
