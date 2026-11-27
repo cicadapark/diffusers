@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import hashlib
+import mmap
 import os
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
@@ -83,6 +84,71 @@ def _record_stream_torchao_tensor(param: torch.Tensor, stream) -> None:
         getattr(param, attr_name).record_stream(stream)
 
 
+# Offsets of the tensors inside an exact-size pinned group buffer are multiples of this, so every typed view is
+# aligned for its dtype and for fast host-to-device copies.
+_EXACT_PIN_ALIGNMENT = 64
+
+
+def _register_host_memory(pointer: int, size: int) -> bool:
+    """Page-lock `size` bytes at `pointer` for the CUDA driver (cudaHostRegister). Returns False on failure."""
+    cudart = torch.cuda.cudart()
+    return int(cudart.cudaHostRegister(pointer, size, 0)) == 0
+
+
+def _unregister_host_memory(pointer: int) -> None:
+    torch.cuda.cudart().cudaHostUnregister(pointer)
+
+
+class _RegisteredHostBuffer(mmap.mmap):
+    """Anonymous memory that is registered with the CUDA driver and unregistered when it is freed.
+
+    Tensors made with `torch.frombuffer` keep this object alive, so the registration ends exactly when the last view
+    of the buffer is gone, never while a view still uses it.
+    """
+
+    _registered_pointer: int | None = None
+
+    def __del__(self):
+        if self._registered_pointer is not None:
+            _unregister_host_memory(self._registered_pointer)
+            self._registered_pointer = None
+
+
+def _pin_group_exactly(tensors: list[torch.Tensor]) -> list[torch.Tensor] | None:
+    """Copy `tensors` into one host buffer of exactly their total size and page-lock it once.
+
+    `Tensor.pin_memory()` takes each tensor from PyTorch's pinned host allocator, which (in the PyTorch versions this
+    was written against) rounds every request up to a power of two, so pinning a model tensor by tensor can cost up to
+    twice its size. Here the group pays only for its own bytes (plus less than `_EXACT_PIN_ALIGNMENT` per tensor).
+    Returns contiguous CPU tensors equal to the inputs, all views of the registered buffer, or None if the memory
+    could not be registered (the caller then pins tensor by tensor).
+    """
+    offsets = []
+    total = 0
+    for tensor in tensors:
+        offsets.append(total)
+        nbytes = tensor.numel() * tensor.element_size()
+        total += (nbytes + _EXACT_PIN_ALIGNMENT - 1) // _EXACT_PIN_ALIGNMENT * _EXACT_PIN_ALIGNMENT
+    if total == 0:
+        return None
+
+    buffer = _RegisteredHostBuffer(-1, total)
+    storage = torch.frombuffer(buffer, dtype=torch.uint8)
+    if not _register_host_memory(storage.data_ptr(), total):
+        del storage
+        buffer.close()
+        return None
+    buffer._registered_pointer = storage.data_ptr()
+
+    views = []
+    for tensor, offset in zip(tensors, offsets):
+        nbytes = tensor.numel() * tensor.element_size()
+        view = storage[offset : offset + nbytes].view(tensor.dtype).view(tensor.shape)
+        view.copy_(tensor)
+        views.append(view)
+    return views
+
+
 # fmt: off
 _GROUP_OFFLOADING = "group_offloading"
 _LAYER_EXECUTION_TRACKER = "layer_execution_tracker"
@@ -105,6 +171,7 @@ class GroupOffloadingConfig:
     record_stream: bool
     low_cpu_mem_usage: bool
     num_blocks_per_group: int | None = None
+    exact_size_pinning: bool = False
     offload_to_disk_path: str | None = None
     stream: torch.cuda.Stream | torch.Stream | None = None
     block_modules: list[str] | None = None
@@ -127,6 +194,7 @@ class ModuleGroup:
         record_stream: bool | None = False,
         low_cpu_mem_usage: bool = False,
         onload_self: bool = True,
+        exact_size_pinning: bool = False,
         offload_to_disk_path: str | None = None,
         group_id: int | str | None = None,
     ) -> None:
@@ -142,6 +210,7 @@ class ModuleGroup:
         self.record_stream = record_stream
         self.onload_self = onload_self
         self.low_cpu_mem_usage = low_cpu_mem_usage
+        self.exact_size_pinning = exact_size_pinning
 
         self.offload_to_disk_path = offload_to_disk_path
         self._is_offloaded_to_disk = False
@@ -184,6 +253,11 @@ class ModuleGroup:
         if self.stream is None:
             return cpu_param_dict
 
+        if self._can_pin_exactly():
+            exact = self._init_exact_pinned_cpu_param_dict()
+            if exact is not None:
+                return exact
+
         for module in self.modules:
             for param in module.parameters():
                 cpu_param_dict[param] = self._to_cpu(param, self.low_cpu_mem_usage)
@@ -196,6 +270,40 @@ class ModuleGroup:
         for buffer in self.buffers:
             cpu_param_dict[buffer] = self._to_cpu(buffer, self.low_cpu_mem_usage)
 
+        return cpu_param_dict
+
+    def _can_pin_exactly(self):
+        onload_type = torch.device(self.onload_device).type
+        return (
+            self.exact_size_pinning
+            and not self.low_cpu_mem_usage
+            and self.stream is not None
+            and onload_type == "cuda"
+            and torch.cuda.is_available()
+        )
+
+    def _init_exact_pinned_cpu_param_dict(self):
+        # The same tensors in the same order as `_init_cpu_param_dict`, but pinned as one exact-size buffer.
+        # TorchAO tensors are subclasses with inner tensors and keep the per-tensor path.
+        keys = []
+        for module in self.modules:
+            keys.extend(module.parameters())
+            keys.extend(module.buffers())
+        keys.extend(self.parameters)
+        keys.extend(self.buffers)
+        keys = list(dict.fromkeys(keys))
+
+        plain_keys = [key for key in keys if not _is_torchao_tensor(key)]
+        plain_sources = [key.data.cpu().contiguous() for key in plain_keys]
+        views = _pin_group_exactly(plain_sources)
+        if views is None:
+            logger.warning("Exact-size pinning failed for an offload group; pinning its tensors one by one instead.")
+            return None
+
+        exact = dict(zip(plain_keys, views))
+        cpu_param_dict = {}
+        for key in keys:
+            cpu_param_dict[key] = exact[key] if key in exact else self._to_cpu(key, self.low_cpu_mem_usage)
         return cpu_param_dict
 
     @contextmanager
@@ -576,6 +684,7 @@ def apply_group_offloading(
     offload_to_disk_path: str | None = None,
     block_modules: list[str] | None = None,
     exclude_kwargs: list[str] | None = None,
+    exact_size_pinning: bool = False,
 ) -> None:
     r"""
     Applies group offloading to the internal layers of a torch.nn.Module. To understand what group offloading is, and
@@ -640,6 +749,12 @@ def apply_group_offloading(
             List of kwarg keys that should not be processed by send_to_device. This is useful for mutable state like
             caching lists that need to maintain their object identity across forward passes. If not provided, will be
             inferred from the module's `_skip_keys` attribute if it exists.
+        exact_size_pinning (`bool`, defaults to `False`):
+            If True (with `use_stream=True` on CUDA, and `low_cpu_mem_usage=False`), the CPU copies of each group are
+            placed in one host buffer of exactly their size, which is page-locked once with `cudaHostRegister`,
+            instead of pinning each tensor separately. PyTorch's pinned allocator rounds each pinned tensor up to a
+            power of two, so this can save a large part of the pinned host memory. If registration fails, the group
+            falls back to pinning tensor by tensor.
 
     Example:
         ```python
@@ -699,6 +814,7 @@ def apply_group_offloading(
         offload_to_disk_path=offload_to_disk_path,
         block_modules=block_modules,
         exclude_kwargs=exclude_kwargs,
+        exact_size_pinning=exact_size_pinning,
     )
     _apply_group_offloading(module, config)
 
@@ -765,6 +881,7 @@ def _apply_group_offloading_block_level(module: torch.nn.Module, config: GroupOf
                     stream=config.stream,
                     record_stream=config.record_stream,
                     low_cpu_mem_usage=config.low_cpu_mem_usage,
+                    exact_size_pinning=config.exact_size_pinning,
                     onload_self=True,
                     group_id=group_id,
                 )
@@ -836,6 +953,7 @@ def _apply_group_offloading_leaf_level(module: torch.nn.Module, config: GroupOff
             stream=config.stream,
             record_stream=config.record_stream,
             low_cpu_mem_usage=config.low_cpu_mem_usage,
+            exact_size_pinning=config.exact_size_pinning,
             onload_self=True,
             group_id=name,
         )
@@ -883,6 +1001,7 @@ def _apply_group_offloading_leaf_level(module: torch.nn.Module, config: GroupOff
             stream=config.stream,
             record_stream=config.record_stream,
             low_cpu_mem_usage=config.low_cpu_mem_usage,
+            exact_size_pinning=config.exact_size_pinning,
             onload_self=True,
             group_id=name,
         )
@@ -905,6 +1024,7 @@ def _apply_group_offloading_leaf_level(module: torch.nn.Module, config: GroupOff
             stream=None,
             record_stream=False,
             low_cpu_mem_usage=config.low_cpu_mem_usage,
+            exact_size_pinning=config.exact_size_pinning,
             onload_self=True,
             group_id=_GROUP_ID_LAZY_LEAF,
         )
