@@ -17,6 +17,13 @@ Report bugs to the upstream project, unless they are in these changes.
 | 0e4f225d6 | 358540907608 | Liu, Sylvan | Add pin_cpu_memory_in_place option to streamed low_cpu_mem_usage group offloading |
 | adcbd4351 | 822fa5a5a4c4 | Liu, Sylvan | Keep page-locked CPU tensors alive while registered |
 
+## Our own changes on top
+
+- The v0.38.0 backport fix: `import pytest` at the top of `tests/hooks/test_group_offloading.py`. The pull request's
+  tests use `pytest.raises`; upstream's file imports pytest since it moved to pytest after v0.38.0, v0.38.0's file does
+  not, and the cherry-pick applied cleanly without it (NameError on a CUDA card). Test file only; the wheel is
+  unchanged.
+
 ## Modified files
 
 | File | Why |
@@ -24,7 +31,7 @@ Report bugs to the upstream project, unless they are in these changes.
 | `src/diffusers/hooks/group_offloading.py` | The pull request: one reused pinned staging buffer per stream for streamed `low_cpu_mem_usage` offloading, and `pin_cpu_memory_in_place`, which page-locks the CPU tensors where they live (`cudaHostRegister`, reference-counted ranges). |
 | `src/diffusers/models/modeling_utils.py` | The pull request: passes `pin_cpu_memory_in_place` through `enable_group_offload()`. |
 | `src/diffusers/pipelines/pipeline_utils.py` | The pull request: passes `pin_cpu_memory_in_place` through the pipeline's group offloading. |
-| `tests/hooks/test_group_offloading.py` | The pull request's tests (they need a CUDA or ROCm card). |
+| `tests/hooks/test_group_offloading.py` | The pull request's tests (they need a CUDA or ROCm card), and our `import pytest` (above). |
 | `setup.py` | This copy's version, `0.38.0+cicadapark.2`. |
 | `CHANGES-cicadapark.md` | This list. |
 | `README.md` | One line at the top that points here. |

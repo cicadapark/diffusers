@@ -16,6 +16,7 @@ import contextlib
 import gc
 import unittest
 
+import pytest
 import torch
 from parameterized import parameterized
 
